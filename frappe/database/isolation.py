@@ -12,10 +12,12 @@ ISOLATION_LEVELS = ("READ UNCOMMITTED", "READ COMMITTED", "REPEATABLE READ", "SE
 def read_committed():
 	"""Run the transactions that begin inside the block at READ COMMITTED, then restore the session's level.
 
-	The level takes effect from the next transaction; the one already open keeps its own. Under a
-	repeatable-read snapshot, MariaDB 11.6+ (innodb_snapshot_isolation) rejects a locking read or a
-	write of a row that another transaction committed after the snapshot; at READ COMMITTED it reads
-	the latest committed row instead.
+	The level takes effect from the next transaction; the one already open keeps its own. Frappe
+	always holds a transaction open, so the one-shot `SET TRANSACTION` cannot be used: the session
+	level is set and restored instead. Under a repeatable-read snapshot, MariaDB 11.6+
+	(innodb_snapshot_isolation) rejects a locking read or a write of a row that another transaction
+	committed after the snapshot; at READ COMMITTED it reads the latest committed row instead.
+	`innodb_snapshot_isolation` itself is never changed.
 	"""
 	if frappe.db.db_type not in ("mariadb", "postgres"):
 		yield

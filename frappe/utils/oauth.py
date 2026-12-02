@@ -22,8 +22,8 @@ if TYPE_CHECKING:
 class SignupDisabledError(frappe.PermissionError): ...
 
 
-# `login_oauth_user` redeems `state` itself unless its caller already did.
-_REDEEM_STATE = object()
+# Default for `login_oauth_user(redirect_to=)`: no caller has redeemed `state` yet.
+_UNSET = object()
 
 
 def build_oauth_url(base_url: str, url: str | None = None) -> str:
@@ -186,8 +186,10 @@ def _login_via_oauth2(provider: str, code: str, state: str, decoder: Callable | 
 	if redirect_to is None:
 		return _respond_sign_in_again()
 
+	# The site's own settings: a failure here is a configuration error, not the provider's answer.
+	exchange = _prepare_code_exchange(provider, code, decoder)
 	try:
-		info = get_info_via_oauth(provider, code, decoder, id_token=id_token)
+		info = _redeem_code(provider, exchange, id_token=id_token)
 	except (KeyError, ValueError, requests.RequestException) as e:
 		# A refused or unreadable exchange: usually a code that was already redeemed or expired.
 		# Log the class only. The message can carry the provider's response, and with it the code.
@@ -208,14 +210,16 @@ def _respond_sign_in_again():
 
 
 def get_info_via_oauth(provider: str, code: str, decoder: Callable | None = None, id_token: bool = False):
-	import jwt
+	exchange = _prepare_code_exchange(provider, code, decoder)
+	return _redeem_code(provider, exchange, id_token=id_token)
 
+
+def _prepare_code_exchange(provider: str, code: str, decoder: Callable | None) -> frappe._dict:
+	"""Read what the code exchange needs from the site's settings, then end the transaction."""
 	if not frappe.db.get_value("Social Login Key", provider, "enable_social_login"):
 		frappe.throw(_("Login with {0} is not enabled").format(provider.title()), frappe.PermissionError)
 
-	flow = get_oauth2_flow(provider)
 	oauth2_providers = get_oauth2_providers()
-
 	args = {
 		"data": {
 			"code": code,
@@ -227,25 +231,36 @@ def get_info_via_oauth(provider: str, code: str, decoder: Callable | None = None
 	if decoder:
 		args["decoder"] = decoder
 
+	exchange = frappe._dict(
+		flow=get_oauth2_flow(provider),
+		args=args,
+		api_endpoint=oauth2_providers[provider].get("api_endpoint"),
+		api_endpoint_args=oauth2_providers[provider].get("api_endpoint_args"),
+	)
+
 	# Settings are read; end the transaction before calling the provider. A snapshot held across
 	# these HTTPS calls makes the user's later writes conflict with whatever others committed
 	# meanwhile (error 1020 under MariaDB's innodb_snapshot_isolation).
 	frappe.db.commit()
+	return exchange
 
-	session = flow.get_auth_session(**args)
+
+def _redeem_code(provider: str, exchange: frappe._dict, *, id_token: bool) -> dict:
+	"""Exchange the code and read the user's claims. Everything here comes from the provider."""
+	import jwt
+
+	session = exchange.flow.get_auth_session(**exchange.args)
 
 	if id_token:
 		parsed_access = json.loads(session.access_token_response.text)
 		token = parsed_access["id_token"]
-		info = jwt.decode(token, flow.client_secret, options={"verify_signature": False})
+		info = jwt.decode(token, exchange.flow.client_secret, options={"verify_signature": False})
 
 	else:
-		api_endpoint = oauth2_providers[provider].get("api_endpoint")
-		api_endpoint_args = oauth2_providers[provider].get("api_endpoint_args")
-		info = session.get(api_endpoint, params=api_endpoint_args).json()
+		info = session.get(exchange.api_endpoint, params=exchange.api_endpoint_args).json()
 
 		if provider == "github" and not info.get("email"):
-			emails = session.get("/user/emails", params=api_endpoint_args).json()
+			emails = session.get("/user/emails", params=exchange.api_endpoint_args).json()
 			email_dict = next(filter(lambda x: x.get("primary"), emails))
 			info["email"] = email_dict.get("email")
 
@@ -261,13 +276,16 @@ def login_oauth_user(
 	provider: str | None = None,
 	state: str,
 	generate_login_token: bool = False,
-	redirect_to: str | None = _REDEEM_STATE,
+	redirect_to: str | None = _UNSET,
 ):
-	"""Sign in the user `data` describes. Pass `redirect_to` only when `state` is already redeemed."""
+	"""Sign in the user `data` describes.
+
+	`redirect_to` is for a caller that already redeemed `state` with `consume_oauth_state()`, which
+	returns a string. Left out, or None, `state` is redeemed and checked here."""
 	if isinstance(data, str):
 		data = json.loads(data)
 
-	if redirect_to is _REDEEM_STATE:
+	if redirect_to is _UNSET or redirect_to is None:
 		redirect_to = consume_oauth_state(state)
 		if redirect_to is None:
 			frappe.respond_as_web_page(

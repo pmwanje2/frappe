@@ -325,11 +325,9 @@ class Session:
 		# insert session
 		if self.user != "Guest":
 			self.insert_session_record()
-			# Commit the session first: the metadata write below can lose a race on the User row, and
-			# the server's rollback of that must not take the new session with it.
-			frappe.db.commit()
 
-			# update user's login metadata
+			# update user's login metadata. `_allow_isolated_commit` commits the new session first: the
+			# metadata write can lose a race on the User row, and that must not take the session with it.
 			now = frappe.utils.now()
 			update_user_metadata(
 				self.data["user"],
@@ -337,6 +335,7 @@ class Session:
 				last_login=now,
 				last_ip=frappe.local.request_ip,
 				last_active=now,
+				_allow_isolated_commit=True,
 			)
 			frappe.db.commit()
 
@@ -479,10 +478,14 @@ class Session:
 				)
 				.set(Sessions.lastupdate, now)
 			).run()
-			# As in `start()`: a lost race on the User row must not roll back the session update.
-			frappe.db.commit(chain=True)
 
-			update_user_metadata(frappe.session.user, last_active=now, last_ip=frappe.local.request_ip)
+			# As in `start()`, this commits the session update before the metadata write.
+			update_user_metadata(
+				frappe.session.user,
+				last_active=now,
+				last_ip=frappe.local.request_ip,
+				_allow_isolated_commit=True,
+			)
 
 			frappe.db.commit()
 			updated_in_db = True
@@ -503,21 +506,25 @@ def update_user_metadata(
 	last_ip: str | None = None,
 	last_active: str | None = None,
 	run_notifications: bool = False,
+	_allow_isolated_commit: bool = False,
 ):
 	"""Best-effort update of a user's session metadata (``last_login``, ``last_ip``, ``last_active``).
 
 	A user can be logged in from many sessions/tabs at once, so these writes frequently
 	contend on the same User row and can deadlock. The data is non-critical -- the next
-	request refreshes it -- so a deadlock is swallowed rather than aborting the request.
+	request refreshes it.
 
-	When the open transaction has no writes, it is committed and the update runs in a READ
-	COMMITTED transaction of its own: under MariaDB's ``innodb_snapshot_isolation`` a write to a
-	row changed after the caller's snapshot would otherwise fail with error 1020. The caller
-	commits it.
+	By default the write joins the caller's transaction and is left for the caller to commit.
+	Where the database keeps the transaction after a deadlock (Postgres), the savepoint undoes
+	just this write and it is skipped. On MariaDB the server has already rolled back the whole
+	transaction, the caller's earlier writes included, so the error is raised to the caller.
 
-	When the transaction does have writes, the update joins it. A deadlock then re-raises: on
-	MariaDB the server has already rolled back the caller's writes, and swallowing that would
-	lose them silently.
+	``Session.start()`` and ``Session.update()`` own their transaction and pass
+	``_allow_isolated_commit=True``: their open transaction, with the session row, is committed
+	first, and the write runs in a READ COMMITTED transaction of its own. Under MariaDB's
+	``innodb_snapshot_isolation`` that cannot fail with error 1020 on a row another request
+	changed meanwhile, and a deadlock loses only this write, so it is swallowed. The caller
+	commits the write.
 	"""
 	values = {}
 	if last_login is not None:
@@ -530,17 +537,16 @@ def update_user_metadata(
 	if user == "Guest" or not values:
 		return
 
-	had_writes = frappe.db.transaction_writes > 0
+	if not _allow_isolated_commit:
+		_write_user_metadata(user, values, run_notifications)
+		return
+
 	try:
-		if had_writes:
+		with read_committed():
+			frappe.db.commit()  # the next transaction begins at READ COMMITTED
 			_write_user_metadata(user, values, run_notifications)
-		else:
-			with read_committed():
-				frappe.db.commit()  # the next transaction begins at READ COMMITTED
-				_write_user_metadata(user, values, run_notifications)
 	except frappe.QueryDeadlockError:
-		if had_writes:
-			raise
+		pass  # only this write was lost: the caller committed its own work first
 
 
 def _write_user_metadata(user: str, values: dict, run_notifications: bool):
