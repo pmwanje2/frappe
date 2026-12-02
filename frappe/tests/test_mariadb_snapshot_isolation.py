@@ -23,6 +23,7 @@ from rauth import OAuth2Service
 import frappe
 import frappe.utils.oauth
 from frappe.auth import CookieManager, LoginManager
+from frappe.automation_engine import drainer, runner
 from frappe.database import savepoint
 from frappe.sessions import Session, hash_sid, update_user_metadata
 from frappe.tests import IntegrationTestCase
@@ -32,6 +33,16 @@ from frappe.utils.oauth import create_oauth_state
 SNAPSHOT_IDP_NAME = "Snapshot Isolation IdP"
 SNAPSHOT_IDP = frappe.scrub(SNAPSHOT_IDP_NAME)
 _MISSING = object()
+DOC_EVENT_TARGET = {}
+
+
+def write_user_row_in_doc_event(doc, method=None):
+	"""A doc event that writes another row in a savepoint, as `update_user_metadata()` does."""
+	with savepoint(frappe.QueryDeadlockError):
+		frappe.db.sql(
+			"update `tabUser` set interest=%s where name=%s",
+			(frappe.generate_hash(length=12), DOC_EVENT_TARGET["user"]),
+		)
 
 
 class OtherConnection:
@@ -315,6 +326,99 @@ class TestSavepointAfterServerRollback(SnapshotIsolationTestCase):
 				end()
 				self.assert_savepoints_work()
 
+	def test_nested_savepoints_unwind_a_server_rollback_without_1305(self):
+		"""`savepoint(Exception)` around `savepoint(QueryDeadlockError)`: the server's rollback took
+		both savepoints, so both unwind with QueryDeadlockError and neither reaches the server."""
+		sentinel = frappe.get_doc({"doctype": "ToDo", "description": "before the outer savepoint"}).insert(
+			ignore_permissions=True
+		)
+		self.open_snapshot(self.user)
+		self.other.change_user(self.user)
+
+		with self.assertRaises(frappe.QueryDeadlockError):
+			with savepoint(Exception):
+				with savepoint(frappe.QueryDeadlockError):
+					self.write_user_row(self.user)
+
+		self.assertEqual(frappe.db.sql("select 1"), ((1,),))
+		self.assertFalse(frappe.db.exists("ToDo", sentinel.name))
+		self.assert_savepoints_work()
+
+	def test_drainer_row_savepoint_around_a_runner_step_unwinds_without_1305(self):
+		"""The drainer's row savepoint wraps the runner's step savepoint. A conflict in the step's
+		action surfaces as QueryDeadlockError from both, not as 1305 from the row's rollback."""
+		test, user = self, self.user
+
+		class ConflictingAction:
+			transactional = True
+
+			def validate(self, params, doctype):
+				pass
+
+			def execute(self, target, params, context):
+				test.write_user_row(user)
+
+		def run_row(row_name):
+			step = {"target": "trigger"}
+			return runner._try_action(
+				ConflictingAction(), step, None, {}, {}, "auto_step_0", 0, time.monotonic()
+			)
+
+		self.open_snapshot(self.user)
+		self.other.change_user(self.user)
+
+		with self.assertRaises(frappe.QueryDeadlockError):
+			drainer._execute_in_savepoint(run_row, "snapshot-isolation-row", 0)
+
+		self.assertEqual(frappe.db.sql("select 1"), ((1,),))
+		self.assert_savepoints_work()
+
+	def test_new_savepoints_work_after_a_deadlock_caught_without_rollback(self):
+		"""Only the savepoints open at the server's rollback are dead. A caller that catches the
+		error and carries on must get working savepoints, even under a name that died."""
+		frappe.db.savepoint("after_server_rollback")
+		self.open_snapshot(self.user)
+		self.other.change_user(self.user)
+		with self.assertRaises(frappe.QueryDeadlockError):
+			self.write_user_row(self.user)
+
+		self.assert_savepoints_work()
+
+	def test_new_savepoints_work_after_reconnecting(self):
+		"""A fresh connection has no savepoints, dead or alive: nothing from the old one carries over."""
+		frappe.db.savepoint("after_server_rollback")
+		self.open_snapshot(self.user)
+		self.other.change_user(self.user)
+		with self.assertRaises(frappe.QueryDeadlockError):
+			self.write_user_row(self.user)
+
+		frappe.db.close()
+		frappe.db.connect()
+		self.assert_savepoints_work()
+
+	def test_server_rollback_in_a_doc_event_never_runs_its_commit_callbacks(self):
+		"""Doc events run with transaction control disabled (`Document.hook`), so nothing in them can
+		roll the client back. Work queued for the commit of the transaction the server rolled back
+		must still never run."""
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "doc event"}).insert(ignore_permissions=True)
+		frappe.db.commit()
+		self.addCleanup(drop_todos, [todo.name])
+		ran = []
+		frappe.db.before_commit.add(lambda: ran.append("before_commit"))
+		frappe.db.after_commit.add(lambda: ran.append("after_commit"))
+		self.open_snapshot(self.user)
+		self.other.change_user(self.user)
+		DOC_EVENT_TARGET["user"] = self.user
+		self.addCleanup(setattr, frappe.local, "doc_events_hooks", None)
+		frappe.local.doc_events_hooks = None
+
+		hooks = {"doc_events": {"ToDo": {"on_update": [f"{__name__}.write_user_row_in_doc_event"]}}}
+		with self.patch_hooks(hooks), self.assertRaises(frappe.QueryDeadlockError):
+			todo.run_method("on_update")
+
+		frappe.db.commit()
+		self.assertEqual(ran, [])
+
 
 class TestSessionWritesUnderSnapshotIsolation(SnapshotIsolationTestCase):
 	def setUp(self):
@@ -378,14 +482,15 @@ class TestSessionWritesUnderSnapshotIsolation(SnapshotIsolationTestCase):
 		self.assertFalse(frappe.db.exists("ToDo", todo.name))
 
 	def test_update_user_metadata_writes_in_its_own_read_committed_transaction(self):
-		"""Without caller writes, the metadata write gets a fresh READ COMMITTED transaction: it
-		persists despite the conflict, and the session's own isolation level comes back after."""
+		"""With `_allow_isolated_commit` (what Session.start/update pass) the metadata write gets a
+		fresh READ COMMITTED transaction: it persists despite the conflict, and the session's own
+		isolation level comes back after."""
 		session_level = frappe.db.sql("select @@SESSION.transaction_isolation")[0][0]
 		self.open_snapshot(self.user)
 		self.other.change_user(self.user)
 		stamp = now()
 
-		update_user_metadata(self.user, last_active=stamp)
+		update_user_metadata(self.user, last_active=stamp, _allow_isolated_commit=True)
 
 		# Still inside the transaction that made the write: a READ COMMITTED read sees a change
 		# committed after its previous read; a REPEATABLE READ snapshot would not.
@@ -403,6 +508,40 @@ class TestSessionWritesUnderSnapshotIsolation(SnapshotIsolationTestCase):
 
 		frappe.db.commit()
 		self.assertEqual(get_datetime(self.stored_user("last_active")), get_datetime(stamp))
+
+	def test_update_user_metadata_never_commits_the_callers_transaction(self):
+		"""A caught `savepoint()` resets `frappe.db.transaction_writes` while the caller's earlier
+		writes are still pending. Those writes stay the caller's to commit or roll back."""
+		todo = frappe.get_doc({"doctype": "ToDo", "description": "caller write"}).insert(
+			ignore_permissions=True
+		)
+		self.addCleanup(drop_todos, [todo.name])
+		with savepoint(frappe.ValidationError):
+			raise frappe.ValidationError("caught by the caller")
+		self.assertEqual(frappe.db.transaction_writes, 0, "precondition: the counter was reset")
+
+		update_user_metadata(self.user, last_active=now())
+
+		self.assertFalse(self.other.query("select name from `tabToDo` where name=%s", (todo.name,)))
+		frappe.db.rollback()
+		self.assertFalse(frappe.db.exists("ToDo", todo.name))
+
+	def test_update_user_metadata_inside_an_outer_savepoint_unwinds_without_1305(self):
+		"""A caller's own `savepoint()` around its writes and `update_user_metadata()`: the server's
+		rollback took the caller's savepoint too, so it unwinds with QueryDeadlockError."""
+		self.open_snapshot(self.user)
+		self.other.change_user(self.user)
+
+		with self.assertRaises(frappe.QueryDeadlockError):
+			with savepoint(Exception):
+				todo = frappe.get_doc({"doctype": "ToDo", "description": "caller write"}).insert(
+					ignore_permissions=True
+				)
+				update_user_metadata(self.user, last_active=now())
+
+		self.assertEqual(frappe.db.sql("select 1"), ((1,),))
+		self.assertFalse(frappe.db.exists("ToDo", todo.name))
+		self.assert_savepoints_work()
 
 
 social_login_calls = []
@@ -556,12 +695,13 @@ class TestOAuthCallbackUnderSnapshotIsolation(SnapshotIsolationTestCase):
 		self.start_callback_request()
 		idp = FakeIdP(self.userinfo(email, subject))
 		get_user_record = frappe.utils.oauth.get_user_record
-		committed = []
+		committed, rolled_back = [], []
 
 		def read_user_then_concurrent_save(user, data, provider):
 			record = get_user_record(user, data, provider)
 			# Work the sign-in queued for its commit, which the server's rollback has undone.
 			frappe.db.after_commit.add(lambda: committed.append(user))
+			frappe.db.after_rollback.add(lambda: rolled_back.append(user))
 			self.other.change_user(user)
 			return record
 
@@ -578,6 +718,7 @@ class TestOAuthCallbackUnderSnapshotIsolation(SnapshotIsolationTestCase):
 		self.assertIn("interrupted", frappe.local.message)
 		self.assertEqual(frappe.session.user, "Guest")
 		self.assertEqual(social_login_calls, [])
+		self.assertEqual(rolled_back, [email], "the 503 handler must roll back, running rollback watchers")
 		self.assertEqual(frappe.db.sql("select 1"), ((1,),))
 		# The client was rolled back with the server: savepoints work, queued callbacks are gone.
 		self.assert_savepoints_work()

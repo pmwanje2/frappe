@@ -15,6 +15,7 @@ from frappe.utils import set_request
 from frappe.utils.oauth import (
 	consume_oauth_state,
 	create_oauth_state,
+	login_oauth_user,
 	login_via_oauth2,
 	login_via_oauth2_id_token,
 )
@@ -219,6 +220,39 @@ class TestSocialLoginKey(IntegrationTestCase):
 					self.assertNotIn(code, frappe.as_json(frappe.local.response))
 					self.assertNotIn(code, frappe.local.message)
 					self.assertEqual(frappe.db.count("Error Log"), error_logs)
+
+	def test_redirect_to_none_still_redeems_the_state(self):
+		"""Only a state the callback already redeemed may skip the check: `redirect_to=None` must not."""
+		github_social_login_setup()
+		claims = {"login": "dummy_username", "id": "223346", "email": TEST_GITHUB_USER}
+
+		login_oauth_user(claims, provider="github", state="attacker-forged-token", redirect_to=None)
+
+		self.assertEqual(frappe.session.user, "Guest")
+		self.assertEqual(frappe.local.response.get("http_status_code"), 417)
+		self.assertNotEqual(frappe.local.response.get("type"), "redirect")
+
+		start_callback()
+		state = create_oauth_state("/app/after-sign-in")
+		login_oauth_user(claims, provider="github", state=state, redirect_to=None)
+
+		self.assertEqual(frappe.session.user, TEST_GITHUB_USER)
+		self.assertEqual(frappe.local.response.get("location"), "/app/after-sign-in")
+		self.assertIsNone(consume_oauth_state(state))
+
+	def test_provider_configuration_errors_are_not_answered_as_an_expired_sign_in(self):
+		"""Only the provider's answer maps to the 401 retry page. A broken site configuration must
+		surface as the error it is, before anything is sent to the provider."""
+		github_social_login_setup()
+		start_callback()
+		frappe.local.conf["github_login"] = {"client_secret": "configured-without-a-client-id"}
+		self.addCleanup(frappe.local.conf.pop, "github_login", None)
+
+		with patch.object(OAuth2Service, "get_auth_session") as exchange, self.assertRaises(KeyError):
+			login_via_oauth2("github", "some-code", create_oauth_state("/app/after-sign-in"))
+
+		exchange.assert_not_called()
+		self.assertNotEqual(frappe.local.response.get("http_status_code"), 401)
 
 	def test_force_disabled_signups(self):
 		key = github_social_login_setup()
