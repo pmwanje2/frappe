@@ -6,6 +6,8 @@ from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
 
+import requests
+
 import frappe
 import frappe.utils
 from frappe import _
@@ -18,6 +20,10 @@ if TYPE_CHECKING:
 
 
 class SignupDisabledError(frappe.PermissionError): ...
+
+
+# `login_oauth_user` redeems `state` itself unless its caller already did.
+_REDEEM_STATE = object()
 
 
 def build_oauth_url(base_url: str, url: str | None = None) -> str:
@@ -166,13 +172,39 @@ def get_redirect_uri(provider: str) -> str:
 
 
 def login_via_oauth2(provider: str, code: str, state: str, decoder: Callable | None = None):
-	info = get_info_via_oauth(provider, code, decoder)
-	login_oauth_user(info, provider=provider, state=state)
+	_login_via_oauth2(provider, code, state, decoder, id_token=False)
 
 
 def login_via_oauth2_id_token(provider: str, code: str, state: str, decoder: Callable | None = None):
-	info = get_info_via_oauth(provider, code, decoder, id_token=True)
-	login_oauth_user(info, provider=provider, state=state)
+	_login_via_oauth2(provider, code, state, decoder, id_token=True)
+
+
+def _login_via_oauth2(provider: str, code: str, state: str, decoder: Callable | None, *, id_token: bool):
+	# Redeem the single-use state before the code: a replayed or expired callback must not reach
+	# the provider at all.
+	redirect_to = consume_oauth_state(state)
+	if redirect_to is None:
+		return _respond_sign_in_again()
+
+	try:
+		info = get_info_via_oauth(provider, code, decoder, id_token=id_token)
+	except (KeyError, ValueError, requests.RequestException) as e:
+		# A refused or unreadable exchange: usually a code that was already redeemed or expired.
+		# Log the class only. The message can carry the provider's response, and with it the code.
+		frappe.logger("oauth").error(f"OAuth sign-in via {provider} failed: {type(e).__name__}")
+		return _respond_sign_in_again()
+
+	login_oauth_user(info, provider=provider, state=state, redirect_to=redirect_to)
+
+
+def _respond_sign_in_again():
+	frappe.respond_as_web_page(
+		_("Sign In Again"),
+		_("This sign-in was already used or has expired. Please sign in again."),
+		http_status_code=401,
+		primary_action="/login",
+		primary_label=_("Sign In"),
+	)
 
 
 def get_info_via_oauth(provider: str, code: str, decoder: Callable | None = None, id_token: bool = False):
@@ -194,6 +226,11 @@ def get_info_via_oauth(provider: str, code: str, decoder: Callable | None = None
 
 	if decoder:
 		args["decoder"] = decoder
+
+	# Settings are read; end the transaction before calling the provider. A snapshot held across
+	# these HTTPS calls makes the user's later writes conflict with whatever others committed
+	# meanwhile (error 1020 under MariaDB's innodb_snapshot_isolation).
+	frappe.db.commit()
 
 	session = flow.get_auth_session(**args)
 
@@ -224,18 +261,21 @@ def login_oauth_user(
 	provider: str | None = None,
 	state: str,
 	generate_login_token: bool = False,
+	redirect_to: str | None = _REDEEM_STATE,
 ):
+	"""Sign in the user `data` describes. Pass `redirect_to` only when `state` is already redeemed."""
 	if isinstance(data, str):
 		data = json.loads(data)
 
-	redirect_to = consume_oauth_state(state)
-	if redirect_to is None:
-		frappe.respond_as_web_page(
-			_("Invalid Request"),
-			_("Your login attempt is invalid or has expired. Please try again."),
-			http_status_code=417,
-		)
-		return
+	if redirect_to is _REDEEM_STATE:
+		redirect_to = consume_oauth_state(state)
+		if redirect_to is None:
+			frappe.respond_as_web_page(
+				_("Invalid Request"),
+				_("Your login attempt is invalid or has expired. Please try again."),
+				http_status_code=417,
+			)
+			return
 
 	# All user emails are stored as lowercase, but OAuth provider could have it in mixed case.
 	# We pass the email as-is to LoginManager, which could result in a session with an incorrect email.
@@ -257,6 +297,18 @@ def login_oauth_user(
 			"Sorry. Signup from Website is disabled.",
 			success=False,
 			http_status_code=403,
+		)
+
+	except frappe.QueryDeadlockError:
+		# Another request changed this user meanwhile. Not retried: `on_social_login` hooks are not
+		# idempotent, and the user can simply sign in again.
+		frappe.db.rollback()
+		return frappe.respond_as_web_page(
+			_("Sign-in Interrupted"),
+			_("Sign-in was interrupted — please sign in again."),
+			http_status_code=503,
+			primary_action="/login",
+			primary_label=_("Sign In"),
 		)
 
 	for method in frappe.get_hooks("on_social_login"):

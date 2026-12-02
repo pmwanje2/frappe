@@ -20,6 +20,7 @@ from frappe import _
 from frappe.apps import get_apps, get_default_path, is_desk_apps
 from frappe.cache_manager import clear_user_cache, reset_metadata_version
 from frappe.database import savepoint
+from frappe.database.isolation import read_committed
 from frappe.query_builder import Order
 from frappe.utils import cint, cstr, get_assets_json
 from frappe.utils.change_log import has_app_update_notifications
@@ -324,6 +325,9 @@ class Session:
 		# insert session
 		if self.user != "Guest":
 			self.insert_session_record()
+			# Commit the session first: the metadata write below can lose a race on the User row, and
+			# the server's rollback of that must not take the new session with it.
+			frappe.db.commit()
 
 			# update user's login metadata
 			now = frappe.utils.now()
@@ -475,10 +479,12 @@ class Session:
 				)
 				.set(Sessions.lastupdate, now)
 			).run()
+			# As in `start()`: a lost race on the User row must not roll back the session update.
+			frappe.db.commit(chain=True)
 
 			update_user_metadata(frappe.session.user, last_active=now, last_ip=frappe.local.request_ip)
 
-			frappe.db.commit(chain=True)
+			frappe.db.commit()
 			updated_in_db = True
 			frappe.cache.hset("session", self.sid_hash, self.data["data"])
 
@@ -502,8 +508,16 @@ def update_user_metadata(
 
 	A user can be logged in from many sessions/tabs at once, so these writes frequently
 	contend on the same User row and can deadlock. The data is non-critical -- the next
-	request refreshes it -- so the write is wrapped in a savepoint and any failure is
-	swallowed rather than aborting the surrounding transaction.
+	request refreshes it -- so a deadlock is swallowed rather than aborting the request.
+
+	When the open transaction has no writes, it is committed and the update runs in a READ
+	COMMITTED transaction of its own: under MariaDB's ``innodb_snapshot_isolation`` a write to a
+	row changed after the caller's snapshot would otherwise fail with error 1020. The caller
+	commits it.
+
+	When the transaction does have writes, the update joins it. A deadlock then re-raises: on
+	MariaDB the server has already rolled back the caller's writes, and swallowing that would
+	lose them silently.
 	"""
 	values = {}
 	if last_login is not None:
@@ -516,6 +530,20 @@ def update_user_metadata(
 	if user == "Guest" or not values:
 		return
 
+	had_writes = frappe.db.transaction_writes > 0
+	try:
+		if had_writes:
+			_write_user_metadata(user, values, run_notifications)
+		else:
+			with read_committed():
+				frappe.db.commit()  # the next transaction begins at READ COMMITTED
+				_write_user_metadata(user, values, run_notifications)
+	except frappe.QueryDeadlockError:
+		if had_writes:
+			raise
+
+
+def _write_user_metadata(user: str, values: dict, run_notifications: bool):
 	with savepoint(frappe.QueryDeadlockError):
 		user_doctype = frappe.qb.DocType("User")
 		query = frappe.qb.update(user_doctype).where(user_doctype.name == user)

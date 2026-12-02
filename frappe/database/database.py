@@ -138,6 +138,10 @@ class Database:
 		# inside `read_only()`: every transaction begins read-only
 		self.in_read_only_transaction = False
 
+		# Set when MariaDB has already rolled back the whole transaction, savepoints included.
+		self._server_rolled_back = False
+		self._server_rollback_cause = None
+
 		# self.db_type: str
 		# self.last_query (lazy) attribute of last sql query executed
 
@@ -292,6 +296,11 @@ class Database:
 				frappe.log(f"Syntax error in query:\n{query} {values or ''}")
 
 			elif self.is_deadlocked(e):
+				if self.db_type == "mariadb":
+					# A deadlock (1213) or snapshot conflict (1020) rolls back the whole transaction on
+					# MariaDB. Postgres keeps the transaction, and its savepoints, until we roll back.
+					self._server_rolled_back = True
+					self._server_rollback_cause = e
 				raise frappe.QueryDeadlockError(e) from e
 
 			elif self.is_timedout(e):
@@ -1191,6 +1200,7 @@ class Database:
 		read_only = read_only or frappe.flags.read_only or self.in_read_only_transaction
 		mode = "READ ONLY" if read_only else ""
 		self.sql(f"START TRANSACTION {mode}")
+		self._clear_server_rollback()
 
 	@contextmanager
 	def read_only(self):
@@ -1242,6 +1252,7 @@ class Database:
 		else:
 			self.sql("commit")
 			self.begin()
+		self._clear_server_rollback()
 
 		self.value_cache.clear()
 		self.after_commit.run()
@@ -1249,6 +1260,8 @@ class Database:
 	def rollback(self, *, save_point=None, chain=False):
 		"""`ROLLBACK` current transaction. Optionally rollback to a known save_point."""
 		if save_point:
+			if self._server_rolled_back:
+				self._reraise_server_rollback()
 			self.sql(f"rollback to savepoint {save_point}")
 			self.value_cache.clear()
 		elif not self._disable_transaction_control:
@@ -1263,6 +1276,7 @@ class Database:
 			else:
 				self.sql("rollback")
 				self.begin()
+			self._clear_server_rollback()
 
 			self.value_cache.clear()
 			self.after_rollback.run()
@@ -1280,7 +1294,23 @@ class Database:
 		self.sql(f"savepoint {save_point}")
 
 	def release_savepoint(self, save_point):
+		if self._server_rolled_back:
+			self._reraise_server_rollback()
 		self.sql(f"release savepoint {save_point}")
+
+	def _clear_server_rollback(self):
+		self._server_rolled_back = False
+		self._server_rollback_cause = None
+
+	def _reraise_server_rollback(self):
+		"""The server already rolled this transaction back, savepoint included: MariaDB would answer
+		1305 to `ROLLBACK TO` or `RELEASE`. Roll back fully so the client's caches and callbacks match
+		the server, then re-raise. Undoing only the savepoint's work would hide that every earlier
+		write in the transaction is gone too."""
+		cause = self._server_rollback_cause
+		self.rollback()
+		self._clear_server_rollback()
+		raise frappe.QueryDeadlockError(cause) from cause
 
 	def field_exists(self, dt, fn):
 		"""Return true of field exists."""
