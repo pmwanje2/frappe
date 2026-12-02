@@ -20,6 +20,7 @@ from frappe import _
 from frappe.apps import get_apps, get_default_path, is_desk_apps
 from frappe.cache_manager import clear_user_cache, reset_metadata_version
 from frappe.database import savepoint
+from frappe.database.isolation import read_committed
 from frappe.query_builder import Order
 from frappe.utils import cint, cstr, get_assets_json
 from frappe.utils.change_log import has_app_update_notifications
@@ -325,7 +326,8 @@ class Session:
 		if self.user != "Guest":
 			self.insert_session_record()
 
-			# update user's login metadata
+			# update user's login metadata. `_allow_isolated_commit` commits the new session first: the
+			# metadata write can lose a race on the User row, and that must not take the session with it.
 			now = frappe.utils.now()
 			update_user_metadata(
 				self.data["user"],
@@ -333,6 +335,7 @@ class Session:
 				last_login=now,
 				last_ip=frappe.local.request_ip,
 				last_active=now,
+				_allow_isolated_commit=True,
 			)
 			frappe.db.commit()
 
@@ -476,9 +479,15 @@ class Session:
 				.set(Sessions.lastupdate, now)
 			).run()
 
-			update_user_metadata(frappe.session.user, last_active=now, last_ip=frappe.local.request_ip)
+			# As in `start()`, this commits the session update before the metadata write.
+			update_user_metadata(
+				frappe.session.user,
+				last_active=now,
+				last_ip=frappe.local.request_ip,
+				_allow_isolated_commit=True,
+			)
 
-			frappe.db.commit(chain=True)
+			frappe.db.commit()
 			updated_in_db = True
 			frappe.cache.hset("session", self.sid_hash, self.data["data"])
 
@@ -497,13 +506,25 @@ def update_user_metadata(
 	last_ip: str | None = None,
 	last_active: str | None = None,
 	run_notifications: bool = False,
+	_allow_isolated_commit: bool = False,
 ):
 	"""Best-effort update of a user's session metadata (``last_login``, ``last_ip``, ``last_active``).
 
 	A user can be logged in from many sessions/tabs at once, so these writes frequently
 	contend on the same User row and can deadlock. The data is non-critical -- the next
-	request refreshes it -- so the write is wrapped in a savepoint and any failure is
-	swallowed rather than aborting the surrounding transaction.
+	request refreshes it.
+
+	By default the write joins the caller's transaction and is left for the caller to commit.
+	Where the database keeps the transaction after a deadlock (Postgres), the savepoint undoes
+	just this write and it is skipped. On MariaDB the server has already rolled back the whole
+	transaction, the caller's earlier writes included, so the error is raised to the caller.
+
+	``Session.start()`` and ``Session.update()`` own their transaction and pass
+	``_allow_isolated_commit=True``: their open transaction, with the session row, is committed
+	first, and the write runs in a READ COMMITTED transaction of its own. Under MariaDB's
+	``innodb_snapshot_isolation`` that cannot fail with error 1020 on a row another request
+	changed meanwhile, and a deadlock loses only this write, so it is swallowed. The caller
+	commits the write.
 	"""
 	values = {}
 	if last_login is not None:
@@ -516,6 +537,19 @@ def update_user_metadata(
 	if user == "Guest" or not values:
 		return
 
+	if not _allow_isolated_commit:
+		_write_user_metadata(user, values, run_notifications)
+		return
+
+	try:
+		with read_committed():
+			frappe.db.commit()  # the next transaction begins at READ COMMITTED
+			_write_user_metadata(user, values, run_notifications)
+	except frappe.QueryDeadlockError:
+		pass  # only this write was lost: the caller committed its own work first
+
+
+def _write_user_metadata(user: str, values: dict, run_notifications: bool):
 	with savepoint(frappe.QueryDeadlockError):
 		user_doctype = frappe.qb.DocType("User")
 		query = frappe.qb.update(user_doctype).where(user_doctype.name == user)

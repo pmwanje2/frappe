@@ -138,6 +138,12 @@ class Database:
 		# inside `read_only()`: every transaction begins read-only
 		self.in_read_only_transaction = False
 
+		# MariaDB only: savepoints open in this transaction (oldest first), and the ones the server
+		# discarded when it rolled the whole transaction back on a deadlock or snapshot conflict.
+		self._open_savepoints: list[str] = []
+		self._dead_savepoints: set[str] = set()
+		self._server_rollback_cause = None
+
 		# self.db_type: str
 		# self.last_query (lazy) attribute of last sql query executed
 
@@ -150,6 +156,7 @@ class Database:
 			self.get_connection()
 		)
 		self._cursor: MySQLdbCursor | MariadbCursor | PostgresCursor | SQLiteCursor = self._conn.cursor()
+		self._forget_savepoints()
 
 		try:
 			if execution_timeout := get_query_execution_timeout():
@@ -292,6 +299,8 @@ class Database:
 				frappe.log(f"Syntax error in query:\n{query} {values or ''}")
 
 			elif self.is_deadlocked(e):
+				if self.db_type == "mariadb":
+					self._note_server_rollback(e)
 				raise frappe.QueryDeadlockError(e) from e
 
 			elif self.is_timedout(e):
@@ -1191,6 +1200,7 @@ class Database:
 		read_only = read_only or frappe.flags.read_only or self.in_read_only_transaction
 		mode = "READ ONLY" if read_only else ""
 		self.sql(f"START TRANSACTION {mode}")
+		self._forget_savepoints()
 
 	@contextmanager
 	def read_only(self):
@@ -1242,6 +1252,7 @@ class Database:
 		else:
 			self.sql("commit")
 			self.begin()
+		self._forget_savepoints()
 
 		self.value_cache.clear()
 		self.after_commit.run()
@@ -1249,7 +1260,10 @@ class Database:
 	def rollback(self, *, save_point=None, chain=False):
 		"""`ROLLBACK` current transaction. Optionally rollback to a known save_point."""
 		if save_point:
+			if save_point in self._dead_savepoints:
+				self._unwind_server_rollback(save_point)
 			self.sql(f"rollback to savepoint {save_point}")
+			self._drop_savepoints_after(save_point)
 			self.value_cache.clear()
 		elif not self._disable_transaction_control:
 			self.before_commit.reset()
@@ -1263,6 +1277,7 @@ class Database:
 			else:
 				self.sql("rollback")
 				self.begin()
+			self._forget_savepoints()
 
 			self.value_cache.clear()
 			self.after_rollback.run()
@@ -1278,9 +1293,60 @@ class Database:
 		        so only changes to database are undone when rolling back to a savepoint.
 		        Avoid using savepoints when writing to filesystem."""
 		self.sql(f"savepoint {save_point}")
+		if self.db_type == "mariadb":
+			# Like the server, a new savepoint replaces one of the same name, dead or alive.
+			self._dead_savepoints.discard(save_point)
+			if save_point in self._open_savepoints:
+				self._open_savepoints.remove(save_point)
+			self._open_savepoints.append(save_point)
 
 	def release_savepoint(self, save_point):
+		if save_point in self._dead_savepoints:
+			self._unwind_server_rollback(save_point)
 		self.sql(f"release savepoint {save_point}")
+		self._drop_savepoints_after(save_point, inclusive=True)
+
+	def _drop_savepoints_after(self, save_point, *, inclusive=False):
+		"""Mirror the server: rolling back to a savepoint discards those set after it, and releasing
+		it discards it too."""
+		if save_point in self._open_savepoints:
+			del self._open_savepoints[self._open_savepoints.index(save_point) + (0 if inclusive else 1) :]
+
+	def _forget_savepoints(self):
+		"""The transaction or connection ended: none of its savepoints exist now, dead or alive."""
+		self._open_savepoints.clear()
+		self._dead_savepoints.clear()
+		self._server_rollback_cause = None
+
+	def _note_server_rollback(self, cause):
+		"""MariaDB rolled back the whole transaction and every savepoint in it, on a deadlock (1213)
+		or a snapshot conflict (1020). Postgres keeps both until we roll back, so it never gets here.
+
+		Only the savepoints open now die: one set after this, even under a reused name, is alive."""
+		self._dead_savepoints.update(self._open_savepoints)
+		self._open_savepoints.clear()
+		self._server_rollback_cause = cause
+		# Nothing queued for this transaction's commit can happen now. Drop it here rather than in
+		# the catch-up rollback: doc events run with transaction control disabled, so there that
+		# rollback never runs and a later commit would fire these for work that is gone.
+		self.before_commit.reset()
+		self.after_commit.reset()
+		self.value_cache.clear()
+
+	def _unwind_server_rollback(self, save_point):
+		"""Unwind a savepoint the server discarded with its transaction. `ROLLBACK TO` or `RELEASE`
+		would fail with 1305. Undo whatever ran since, which is all of the current transaction because
+		the savepoint predates it, then re-raise: the work before the savepoint is lost too, so no
+		caller may take this for a partial undo. Enclosing savepoints that died stay dead, so each
+		`savepoint()` on the way out unwinds the same way."""
+		cause = self._server_rollback_cause
+		self._dead_savepoints.discard(save_point)
+		still_dead = set(self._dead_savepoints)
+		if not self._disable_transaction_control:
+			self.rollback()
+		self._dead_savepoints |= still_dead
+		self._server_rollback_cause = cause if still_dead else None
+		raise frappe.QueryDeadlockError(cause) from cause
 
 	def field_exists(self, dt, fn):
 		"""Return true of field exists."""
@@ -1453,6 +1519,7 @@ class Database:
 			self._conn.close()
 			self._cursor = None
 			self._conn = None
+		self._forget_savepoints()
 
 	@staticmethod
 	def escape(s, percent=True):

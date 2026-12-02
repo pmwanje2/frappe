@@ -1,7 +1,10 @@
 # Copyright (c) 2017, Frappe Technologies and Contributors
 # License: MIT. See LICENSE
+import logging
+from contextlib import contextmanager
 from unittest.mock import MagicMock, patch
 
+import requests
 from rauth import OAuth2Service
 
 import frappe
@@ -9,9 +12,16 @@ from frappe.auth import CookieManager, LoginManager
 from frappe.integrations.doctype.social_login_key.social_login_key import BaseUrlNotSetError
 from frappe.tests import IntegrationTestCase
 from frappe.utils import set_request
-from frappe.utils.oauth import consume_oauth_state, create_oauth_state, login_via_oauth2
+from frappe.utils.oauth import (
+	consume_oauth_state,
+	create_oauth_state,
+	login_oauth_user,
+	login_via_oauth2,
+	login_via_oauth2_id_token,
+)
 
 TEST_GITHUB_USER = "githublogin@example.com"
+SIGN_IN_AGAIN = "This sign-in was already used or has expired. Please sign in again."
 
 
 class TestSocialLoginKey(IntegrationTestCase):
@@ -122,7 +132,7 @@ class TestSocialLoginKey(IntegrationTestCase):
 			login_via_oauth2("github", "iwriu", "attacker-forged-token")
 
 		self.assertEqual(frappe.session.user, "Guest")
-		self.assertEqual(frappe.local.response.get("http_status_code"), 417)
+		self.assertEqual(frappe.local.response.get("http_status_code"), 401)
 		self.assertNotEqual(frappe.local.response.get("type"), "redirect")
 
 	def test_oauth_state_cannot_be_replayed(self):
@@ -146,7 +156,103 @@ class TestSocialLoginKey(IntegrationTestCase):
 		with patch.object(OAuth2Service, "get_auth_session", return_value=mock_session):
 			login_via_oauth2("github", "iwriu", state)
 		self.assertEqual(frappe.session.user, "Guest")
+		self.assertEqual(frappe.local.response.get("http_status_code"), 401)
+
+	def test_replayed_oauth_state_is_refused_before_the_code_exchange(self):
+		"""Both callbacks redeem `state` first: a reused one gets a 401 asking to sign in again,
+		and the provider is never asked to exchange the code."""
+		github_social_login_setup()
+
+		mock_session = MagicMock()
+		mock_session.get.side_effect = github_response_for_login
+
+		state = create_oauth_state("/app/some-legit-page")
+		with patch.object(OAuth2Service, "get_auth_session", return_value=mock_session) as first_exchange:
+			login_via_oauth2("github", "first-code", state)
+		first_exchange.assert_called_once()
+		self.assertEqual(frappe.session.user, TEST_GITHUB_USER)
+
+		for callback in (login_via_oauth2, login_via_oauth2_id_token):
+			with self.subTest(callback=callback.__name__):
+				start_callback()
+				with patch.object(OAuth2Service, "get_auth_session") as replayed_exchange:
+					callback("github", "replayed-code", state)
+
+				replayed_exchange.assert_not_called()
+				self.assertEqual(frappe.local.response.get("http_status_code"), 401)
+				self.assertNotEqual(frappe.local.response.get("type"), "redirect")
+				self.assertIn(SIGN_IN_AGAIN, frappe.local.message)
+				self.assertEqual(frappe.session.user, "Guest")
+
+	def test_provider_errors_return_401_without_logging_the_code(self):
+		"""A failed code exchange is a sign-in to retry, not a server error. The log names the
+		provider and the exception class only: provider errors can echo the code back."""
+		key = github_social_login_setup()
+		code = "authorization-code-" + frappe.generate_hash(length=16)
+		client_secret = key.get_password("client_secret")
+		failures = (
+			KeyError(f"Decoder failed to handle access_token. Provider returned: code={code}"),
+			ValueError(f"Expecting value: line 1 column 1, code={code}"),
+			requests.ConnectionError(f"Max retries exceeded with url: /login/oauth/access_token?code={code}"),
+		)
+
+		for callback in (login_via_oauth2, login_via_oauth2_id_token):
+			for failure in failures:
+				with self.subTest(callback=callback.__name__, failure=type(failure).__name__):
+					start_callback()
+					error_logs = frappe.db.count("Error Log")
+					with (
+						patch.object(OAuth2Service, "get_auth_session", side_effect=failure),
+						capture_log_lines("oauth") as logged,
+					):
+						callback("github", code, create_oauth_state("/app/after-sign-in"))
+
+					self.assertEqual(frappe.local.response.get("http_status_code"), 401)
+					self.assertNotEqual(frappe.local.response.get("type"), "redirect")
+					self.assertIn(SIGN_IN_AGAIN, frappe.local.message)
+					self.assertEqual(frappe.session.user, "Guest")
+					self.assertTrue(
+						any("github" in line and type(failure).__name__ in line for line in logged), logged
+					)
+					for line in logged:
+						self.assertNotIn(code, line)
+						self.assertNotIn(client_secret, line)
+					self.assertNotIn(code, frappe.as_json(frappe.local.response))
+					self.assertNotIn(code, frappe.local.message)
+					self.assertEqual(frappe.db.count("Error Log"), error_logs)
+
+	def test_redirect_to_none_still_redeems_the_state(self):
+		"""Only a state the callback already redeemed may skip the check: `redirect_to=None` must not."""
+		github_social_login_setup()
+		claims = {"login": "dummy_username", "id": "223346", "email": TEST_GITHUB_USER}
+
+		login_oauth_user(claims, provider="github", state="attacker-forged-token", redirect_to=None)
+
+		self.assertEqual(frappe.session.user, "Guest")
 		self.assertEqual(frappe.local.response.get("http_status_code"), 417)
+		self.assertNotEqual(frappe.local.response.get("type"), "redirect")
+
+		start_callback()
+		state = create_oauth_state("/app/after-sign-in")
+		login_oauth_user(claims, provider="github", state=state, redirect_to=None)
+
+		self.assertEqual(frappe.session.user, TEST_GITHUB_USER)
+		self.assertEqual(frappe.local.response.get("location"), "/app/after-sign-in")
+		self.assertIsNone(consume_oauth_state(state))
+
+	def test_provider_configuration_errors_are_not_answered_as_an_expired_sign_in(self):
+		"""Only the provider's answer maps to the 401 retry page. A broken site configuration must
+		surface as the error it is, before anything is sent to the provider."""
+		github_social_login_setup()
+		start_callback()
+		frappe.local.conf["github_login"] = {"client_secret": "configured-without-a-client-id"}
+		self.addCleanup(frappe.local.conf.pop, "github_login", None)
+
+		with patch.object(OAuth2Service, "get_auth_session") as exchange, self.assertRaises(KeyError):
+			login_via_oauth2("github", "some-code", create_oauth_state("/app/after-sign-in"))
+
+		exchange.assert_not_called()
+		self.assertNotEqual(frappe.local.response.get("http_status_code"), 401)
 
 	def test_force_disabled_signups(self):
 		key = github_social_login_setup()
@@ -288,3 +394,29 @@ def github_social_login_setup():
 	frappe.local.login_manager = LoginManager()
 
 	return create_github_social_login_key()
+
+
+def start_callback():
+	"""Reset what a previous callback left behind, as a fresh request would start."""
+	frappe.set_user("Guest")
+	for key in ("type", "location", "http_status_code"):
+		frappe.local.response.pop(key, None)
+	frappe.local.message = ""
+
+
+@contextmanager
+def capture_log_lines(module: str):
+	"""Collect what `frappe.logger(module)` emits at its configured level."""
+	lines = []
+
+	class ListHandler(logging.Handler):
+		def emit(self, record):
+			lines.append(record.getMessage())
+
+	logger = frappe.logger(module)
+	handler = ListHandler()
+	logger.addHandler(handler)
+	try:
+		yield lines
+	finally:
+		logger.removeHandler(handler)
