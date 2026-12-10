@@ -8,6 +8,7 @@ permission, homepage, default variables, system defaults etc
 """
 
 import json
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from urllib.parse import unquote
 
@@ -26,6 +27,46 @@ from frappe.utils import cint, cstr, get_assets_json
 from frappe.utils.change_log import has_app_update_notifications
 from frappe.utils.data import add_to_date, sha256_hash
 from frappe.utils.island import get_ui_islands
+
+_ER_UNKNOWN_SYSTEM_VARIABLE = 1193
+
+
+@contextmanager
+def _without_mariadb_snapshot_isolation():
+	"""Temporarily disable MariaDB's session-level ``innodb_snapshot_isolation`` for one statement.
+
+	Under REPEATABLE READ with ``innodb_snapshot_isolation=ON`` (default since MariaDB 11.6),
+	writing a ``tabSessions`` row that another request committed a change to after this
+	transaction's read view opened raises error 1020 (``ER_CHECKREAD``) and rolls back the
+	whole transaction. Session deletes (logout / simultaneous-session eviction) and
+	last-writer-wins session refreshes must succeed against the latest committed row without
+	changing the global setting.
+
+	No-op on non-MariaDB backends, on MariaDB versions lacking the variable (1193), or when
+	the session already has snapshot isolation disabled.
+	"""
+	if frappe.db.db_type != "mariadb":
+		yield
+		return
+
+	try:
+		row = frappe.db.sql("SELECT @@SESSION.innodb_snapshot_isolation")
+	except (frappe.db.OperationalError, frappe.db.InternalError) as exc:
+		if exc.args and exc.args[0] == _ER_UNKNOWN_SYSTEM_VARIABLE:
+			yield
+			return
+		raise
+
+	previous = cint(row[0][0]) if row else 0
+	if not previous:
+		yield
+		return
+
+	frappe.db.sql("SET SESSION innodb_snapshot_isolation = 0")
+	try:
+		yield
+	finally:
+		frappe.db.sql("SET SESSION innodb_snapshot_isolation = 1")
 
 
 def hash_sid(sid: str) -> str:
@@ -125,7 +166,8 @@ def delete_session(sid=None, user=None, reason="Session Expired", *, sid_hash=No
 			user = user_details[0].get("user")
 
 	logout_feed(user, reason)
-	frappe.db.delete("Sessions", {"sid": sid_hash})
+	with _without_mariadb_snapshot_isolation():
+		frappe.db.delete("Sessions", {"sid": sid_hash})
 	frappe.db.commit(chain=True)
 
 	frappe.cache.hdel("session", sid_hash)
@@ -468,8 +510,7 @@ class Session:
 			self.data.data.session_ip = frappe.local.request_ip
 
 			Sessions = frappe.qb.DocType("Sessions")
-			# update sessions table
-			(
+			query = (
 				frappe.qb.update(Sessions)
 				.where(Sessions.sid == self.sid_hash)
 				.set(
@@ -477,7 +518,10 @@ class Session:
 					frappe.as_json(self.data["data"], indent=None, separators=(",", ":")),
 				)
 				.set(Sessions.lastupdate, now)
-			).run()
+			)
+			# update sessions table
+			with _without_mariadb_snapshot_isolation():
+				query.run()
 
 			# As in `start()`, this commits the session update before the metadata write.
 			update_user_metadata(
