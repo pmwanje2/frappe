@@ -16,8 +16,9 @@ from rauth import OAuth2Service
 import frappe
 import frappe.utils.oauth as oauth_module
 from frappe.auth import CookieManager, LoginManager
+from frappe.core.doctype.activity_log.activity_log import ActivityLog
 from frappe.core.doctype.system_settings.system_settings import clear_system_settings_cache
-from frappe.sessions import clear_sessions
+from frappe.sessions import clear_sessions, hash_sid
 from frappe.tests import IntegrationTestCase
 from frappe.utils import set_request
 from frappe.utils.oauth import create_oauth_state, login_oauth_user, login_via_oauth2
@@ -184,6 +185,7 @@ class TestOAuthSigninActivityLog(IntegrationTestCase):
 		self._clear_test_activity_logs()
 
 	def _restore_state(self):
+		frappe.flags.read_only = False
 		frappe.db.rollback()
 		frappe.set_user("Administrator")
 		for email in (_ADMIN_USER, _LINKED_ADMIN_USER, _CUSTOM_PROP_USER, _WEBSITE_USER):
@@ -548,3 +550,245 @@ class TestOAuthSigninActivityLog(IntegrationTestCase):
 			combined = f"{log.subject or ''}\n{log.content or ''}"
 			for secret in secrets:
 				self.assertNotIn(secret, combined)
+
+	def test_maximus_first_link_whitespace_userid_normalized_in_social_login_and_activity_log(self):
+		self.assertIsNone(
+			frappe.db.get_value(
+				"User Social Login",
+				{"parent": _ADMIN_USER, "provider": "maximus"},
+				"userid",
+			)
+		)
+		self._start_guest_oauth_request()
+		login_oauth_user(
+			{"email": _ADMIN_USER, "sub": "  sub-1  ", "email_verified": True},
+			provider="maximus",
+			state=create_oauth_state("/desk"),
+		)
+
+		self.assertEqual(frappe.session.user, _ADMIN_USER)
+		linked_userid = frappe.db.get_value(
+			"User Social Login",
+			{
+				"parent": _ADMIN_USER,
+				"parenttype": "User",
+				"parentfield": "social_logins",
+				"provider": "maximus",
+			},
+			"userid",
+		)
+		self.assertEqual(linked_userid, "sub-1")
+
+		rows = self._maximus_activity_rows(_ADMIN_USER)
+		self.assertEqual(len(rows), 1, f"Expected 1 MAX\\MUS Activity Log row, got: {rows}")
+		row = rows[0]
+		expected_subject = f"{_MAXIMUS_PREFIX} (maximus:{linked_userid})"
+		self.assertEqual(row.operation, "Login")
+		self.assertEqual(row.status, "Success")
+		self.assertEqual(row.subject, "MAX\\MUS sign-in link (maximus:sub-1)")
+		self.assertEqual(row.subject, expected_subject)
+
+		# Exact SiteOps parameterized SQL + _matches_signin_subject parity.
+		param_matches = frappe.db.sql(
+			_SITEOPS_ADMIN_SIGNIN_SQL, (len(_MAXIMUS_PREFIX), _MAXIMUS_PREFIX)
+		)
+		self.assertTrue(
+			any(u == _ADMIN_USER and subj == expected_subject and created for u, subj, created in param_matches),
+			f"Parameterized SiteOps SQL did not match trimmed userid: {param_matches}",
+		)
+
+	def test_maximus_first_link_empty_whitespace_or_missing_userid_persists_no_social_login(self):
+		for bad_claims in (
+			{"email": _ADMIN_USER, "sub": "", "email_verified": True},
+			{"email": _ADMIN_USER, "sub": "   ", "email_verified": True},
+			{"email": _ADMIN_USER, "email_verified": True},
+		):
+			with self.subTest(bad_claims=bad_claims):
+				frappe.db.sql(
+					"DELETE FROM `tabUser Social Login` WHERE parent = %s AND provider = 'maximus'",
+					(_ADMIN_USER,),
+				)
+				self._clear_test_activity_logs()
+				self._start_guest_oauth_request()
+
+				login_oauth_user(bad_claims, provider="maximus", state=create_oauth_state("/desk"))
+
+				self.assertEqual(frappe.session.user, _ADMIN_USER)
+				social_rows = frappe.get_all(
+					"User Social Login",
+					filters={"parent": _ADMIN_USER, "provider": "maximus"},
+					fields=["userid"],
+				)
+				self.assertEqual(social_rows, [], f"Expected no blank User Social Login row, got: {social_rows}")
+				self.assertEqual(self._maximus_activity_rows(_ADMIN_USER), [])
+
+	def test_maximus_rejects_control_and_format_chars_in_userid(self):
+		for bad_sub in (
+			"sub-1\nforged",
+			"sub-1\rforged",
+			"sub-1\x00forged",
+			"sub-1\u200bforged",
+		):
+			with self.subTest(bad_sub=bad_sub):
+				frappe.db.sql(
+					"DELETE FROM `tabUser Social Login` WHERE parent = %s AND provider = 'maximus'",
+					(_ADMIN_USER,),
+				)
+				self._clear_test_activity_logs()
+				self._start_guest_oauth_request()
+
+				login_oauth_user(
+					{"email": _ADMIN_USER, "sub": bad_sub, "email_verified": True},
+					provider="maximus",
+					state=create_oauth_state("/desk"),
+				)
+
+				self.assertEqual(frappe.session.user, _ADMIN_USER)
+				social_rows = frappe.get_all(
+					"User Social Login",
+					filters={"parent": _ADMIN_USER, "provider": "maximus"},
+					fields=["userid"],
+				)
+				self.assertEqual(
+					social_rows,
+					[],
+					f"Expected no dirty User Social Login row for {bad_sub!r}, got: {social_rows}",
+				)
+				self.assertEqual(self._maximus_activity_rows(_ADMIN_USER), [])
+
+	def test_maximus_read_only_mode_skips_activity_log_without_raising(self):
+		self._start_guest_oauth_request()
+		orig_login_as = LoginManager.login_as
+
+		def _login_as_then_enter_read_only(manager, user, *args, **kwargs):
+			orig_login_as(manager, user, *args, **kwargs)
+			frappe.flags.read_only = True
+			# Start a genuine MariaDB READ ONLY transaction so any subsequent DB
+			# write raises frappe.InReadOnlyMode instead of silently succeeding.
+			frappe.db.commit()
+
+		orig_logger = frappe.logger
+		mock_oauth_logger = MagicMock()
+
+		def _route_logger(module=None, *args, **kwargs):
+			if module == "oauth":
+				return mock_oauth_logger
+			return orig_logger(module, *args, **kwargs)
+
+		try:
+			with (
+				patch.object(
+					LoginManager, "login_as", autospec=True, side_effect=_login_as_then_enter_read_only
+				),
+				patch.object(frappe, "logger", side_effect=_route_logger),
+			):
+				login_oauth_user(
+					{"email": _LINKED_ADMIN_USER, "sub": "kc-sub-linked-002", "email_verified": True},
+					provider="maximus",
+					state=create_oauth_state("/desk"),
+				)
+		finally:
+			frappe.flags.read_only = False
+			frappe.db.rollback()
+
+		self.assertEqual(frappe.session.user, _LINKED_ADMIN_USER)
+		self.assertEqual(frappe.local.response.get("type"), "redirect")
+		self.assertEqual(self._maximus_activity_rows(_LINKED_ADMIN_USER), [])
+		mock_oauth_logger.error.assert_not_called()
+
+	def test_maximus_activity_log_failure_is_non_fatal_rolls_back_and_preserves_session(self):
+		orig_insert = ActivityLog.insert
+		orig_logger = frappe.logger
+		client_secret = frappe.get_doc("Social Login Key", "maximus").get_password("client_secret")
+
+		def _deadlock_after_partial_write(doc, *args, **kwargs):
+			res = orig_insert(doc, *args, **kwargs)
+			if (doc.subject or "").startswith(_MAXIMUS_PREFIX):
+				raise frappe.QueryDeadlockError("simulated deadlock after partial Activity Log write")
+			return res
+
+		def _db_error_before_write(doc, *args, **kwargs):
+			if (doc.subject or "").startswith(_MAXIMUS_PREFIX):
+				raise RuntimeError("simulated database write failure")
+			return orig_insert(doc, *args, **kwargs)
+
+		for case_name, failing_insert, expected_exc_name in (
+			("deadlock_after_partial_write", _deadlock_after_partial_write, "QueryDeadlockError"),
+			("db_error_before_write", _db_error_before_write, "RuntimeError"),
+		):
+			with self.subTest(case=case_name):
+				clear_sessions(user=_LINKED_ADMIN_USER, force=True)
+				self._clear_test_activity_logs()
+				self._start_guest_oauth_request()
+
+				secret_code = f"dummy-oauth-code-{case_name}-9f8e"
+				state = create_oauth_state("/desk")
+				access_tok = f"dummy-access-tok-{case_name}-9a8b"
+				id_tok = f"dummy-id-tok-{case_name}-7c6d"
+				refresh_tok = f"dummy-refresh-tok-{case_name}-5e4f"
+
+				mock_session = MagicMock()
+				mock_session.get.return_value = MagicMock(
+					status_code=200,
+					json=MagicMock(
+						return_value={
+							"email": _LINKED_ADMIN_USER,
+							"sub": "kc-sub-linked-002",
+							"email_verified": True,
+							"access_token": access_tok,
+							"id_token": id_tok,
+							"refresh_token": refresh_tok,
+						}
+					),
+				)
+
+				mock_oauth_logger = MagicMock()
+
+				def _route_logger(module=None, *args, **kwargs):
+					if module == "oauth":
+						return mock_oauth_logger
+					return orig_logger(module, *args, **kwargs)
+
+				with (
+					patch.object(OAuth2Service, "get_auth_session", return_value=mock_session),
+					patch.object(ActivityLog, "insert", autospec=True, side_effect=failing_insert),
+					patch.object(frappe, "logger", side_effect=_route_logger),
+				):
+					login_via_oauth2("maximus", secret_code, state)
+
+				self.assertEqual(frappe.session.user, _LINKED_ADMIN_USER)
+				self.assertEqual(frappe.local.response.get("type"), "redirect")
+				self.assertTrue(frappe.local.session.sid)
+				self.assertTrue(
+					frappe.db.sql(
+						"SELECT user FROM `tabSessions` WHERE sid = %s AND user = %s",
+						(hash_sid(frappe.local.session.sid), _LINKED_ADMIN_USER),
+					),
+					"Expected authenticated session to stay committed in tabSessions",
+				)
+				self.assertEqual(
+					self._maximus_activity_rows(_LINKED_ADMIN_USER),
+					[],
+					"Expected failed/partial MAX\\MUS Activity Log write to be rolled back cleanly",
+				)
+				login_logs = frappe.get_all(
+					"Activity Log",
+					filters={"user": _LINKED_ADMIN_USER, "operation": "Login", "status": "Success"},
+					fields=["subject"],
+				)
+				self.assertTrue(
+					login_logs,
+					"Expected standard LoginManager Activity Log entry to survive secondary rollback",
+				)
+				mock_oauth_logger.error.assert_called_once()
+				call_args = mock_oauth_logger.error.call_args
+				logged = (
+					call_args.args[0] % call_args.args[1:]
+					if len(call_args.args) > 1
+					else str(call_args.args[0])
+				)
+				self.assertIn("maximus", logged)
+				self.assertIn(_LINKED_ADMIN_USER, logged)
+				self.assertIn(expected_exc_name, logged)
+				for secret in (secret_code, state, client_secret, access_tok, id_tok, refresh_tok):
+					self.assertNotIn(secret, logged)
