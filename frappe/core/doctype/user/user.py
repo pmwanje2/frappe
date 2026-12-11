@@ -58,6 +58,19 @@ desk_properties = (
 	"dock_mode",
 )
 
+# Machine-readable capability flag indicating that self-service password reset
+# and password-update flows refuse requests whenever
+# System Settings.disable_user_pass_login is enabled.
+PASSWORD_RESET_DISABLED_WHEN_USER_PASS_LOGIN_DISABLED = True
+
+
+def _ensure_password_reset_allowed() -> None:
+	if cint(frappe.get_system_settings("disable_user_pass_login")):
+		frappe.throw(
+			_("Password reset is disabled because login with username and password is not allowed."),
+			frappe.PermissionError,
+		)
+
 
 class User(Document):
 	# begin: auto-generated types
@@ -495,6 +508,7 @@ class User(Document):
 					not self.flags.no_welcome_mail
 					and cint(self.send_welcome_email)
 					and not self.flags.email_sent
+					and not cint(frappe.get_system_settings("disable_user_pass_login"))
 				):
 					self.send_welcome_mail_to_user()
 					self.flags.email_sent = 1
@@ -514,10 +528,12 @@ class User(Document):
 
 	@Document.hook
 	def validate_reset_password(self):
-		pass
+		_ensure_password_reset_allowed()
 
 	def _reset_password(self, send_email=False, password_expired=False):
 		from frappe.utils import get_url
+
+		_ensure_password_reset_allowed()
 
 		key = frappe.generate_hash()
 		hashed_key = sha256_hash(key)
@@ -1071,6 +1087,8 @@ def update_password(
 	    old_password (str, optional): Old password. Defaults to None.
 	"""
 
+	_ensure_password_reset_allowed()
+
 	if len(new_password) > MAX_PASSWORD_SIZE:
 		frappe.throw(_("Password size exceeded the maximum allowed size."))
 
@@ -1327,6 +1345,10 @@ def set_first_password(new_password: str) -> None:
 @frappe.whitelist(allow_guest=True, methods=["POST"])
 @rate_limit(limit=get_password_reset_limit, seconds=60 * 60)
 def reset_password(user: str) -> None:
+	# Refuse unconditionally before touching any User record so callers cannot
+	# enumerate accounts or trigger reset emails when password login is disabled.
+	_ensure_password_reset_allowed()
+
 	# Always return the same generic response regardless of whether the user
 	# exists, is disabled, or is restricted. This prevents username enumeration
 	# via different messages or HTTP status codes (CWE-204).

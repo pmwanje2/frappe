@@ -378,6 +378,7 @@ login.login_handlers = (function () {
 			}
 		},
 		401: get_error_handler({{ _("Invalid credentials, try again.") | tojson }}),
+		403: get_error_handler({{ _("Not Permitted") | tojson }}),
 		417: get_error_handler({{ _("Oops! Something went wrong.") | tojson }}),
 		429: get_error_handler({{ _("Too many requests. Please try again later.") | tojson }}),
 		500: get_error_handler({{ _("Something went wrong.") | tojson }}),

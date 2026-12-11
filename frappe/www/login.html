@@ -152,6 +152,7 @@
 
 	<section class='for-forgot'>
 		<div class="login-content page-card flex flex-col gap-5">
+			{%- if not disable_user_pass_login -%}
 			{{ logo_section(_('Forgot Password?'), _("Please enter your email, we'll send you password reset link")) }}
 			<form class="form-signin form-forgot hide flex flex-col gap-8" role="form" novalidate>
 				<div class="page-card-body flex flex-col gap-4">
@@ -171,6 +172,9 @@
 						type="submit" disabled>{{ _("Send Link") }}</button>
 				</div>
 			</form>
+			{%- else -%}
+			{{ logo_section(_('Forgot Password?'), _("Password reset is disabled because login with username and password is not allowed.")) }}
+			{%- endif -%}
 			<div class="text-center sign-up-message text-p-sm text-ink-gray-6 mt-auto mb-0">
 				<a href="#login" class="text-p-sm-semibold text-ink-gray-6">{{ _("Back to sign in") }}</a>
 			</div>
