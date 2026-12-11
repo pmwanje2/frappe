@@ -22,6 +22,11 @@ if TYPE_CHECKING:
 class SignupDisabledError(frappe.PermissionError): ...
 
 
+# Machine-readable capability flag indicating that successful MAX\MUS OAuth
+# sign-ins record an Activity Log entry binding the user and OAuth subject.
+OAUTH_SIGNIN_ACTIVITY_LOG = True
+
+
 # Default for `login_oauth_user(redirect_to=)`: no caller has redeemed `state` yet.
 _UNSET = object()
 
@@ -333,6 +338,7 @@ def login_oauth_user(
 		frappe.get_attr(method)(user=user, provider=provider, claims=data)
 
 	frappe.local.login_manager.login_as(user)
+	_record_oauth_signin_activity(user, provider, data)
 
 	# because of a GET request!
 	frappe.db.commit()
@@ -411,9 +417,7 @@ def update_oauth_user(user: str, data: dict, provider: str):
 			case "salesforce":
 				user.set_social_login_userid(provider, userid="/".join(data["sub"].split("/")[-2:]))
 			case _:
-				user_id_property = (
-					frappe.db.get_value("Social Login Key", provider, "user_id_property") or "sub"
-				)
+				user_id_property = _get_oauth_userid_property(provider)
 				user.set_social_login_userid(provider, userid=data[user_id_property])
 
 	if update_user_record:
@@ -424,6 +428,51 @@ def update_oauth_user(user: str, data: dict, provider: str):
 			user.add_roles(default_role)
 
 		user.save()
+
+
+def _get_oauth_userid_property(provider: str) -> str:
+	return frappe.db.get_value("Social Login Key", provider, "user_id_property") or "sub"
+
+
+def _extract_oauth_userid(data: dict, provider: str | None) -> str:
+	if not provider or not isinstance(data, dict):
+		return ""
+
+	match provider:
+		case "facebook" | "google" | "github":
+			raw_userid = data.get("id")
+		case "frappe" | "office_365":
+			raw_userid = data.get("sub")
+		case "salesforce":
+			sub = data.get("sub")
+			raw_userid = "/".join(sub.split("/")[-2:]) if isinstance(sub, str) and sub else None
+		case _:
+			raw_userid = data.get(_get_oauth_userid_property(provider))
+
+	if isinstance(raw_userid, str):
+		return raw_userid.strip()
+	if isinstance(raw_userid, int) and not isinstance(raw_userid, bool):
+		return str(raw_userid)
+	return ""
+
+
+def _record_oauth_signin_activity(user: str, provider: str | None, data: dict) -> None:
+	if provider != "maximus" or not user or user.lower() in ("administrator", "guest"):
+		return
+
+	userid = _extract_oauth_userid(data, provider)
+	if not userid:
+		return
+
+	frappe.get_doc(
+		{
+			"doctype": "Activity Log",
+			"user": user,
+			"operation": "Login",
+			"status": "Success",
+			"subject": f"MAX\\MUS sign-in link ({provider}:{userid})",
+		}
+	).insert(ignore_permissions=True)
 
 
 def get_first_name(data: dict) -> str:
