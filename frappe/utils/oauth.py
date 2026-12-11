@@ -2,6 +2,7 @@
 # License: MIT. See LICENSE
 
 import json
+import unicodedata
 from collections.abc import Callable
 from typing import TYPE_CHECKING
 from urllib.parse import urlparse
@@ -20,6 +21,11 @@ if TYPE_CHECKING:
 
 
 class SignupDisabledError(frappe.PermissionError): ...
+
+
+# Machine-readable capability flag indicating that successful MAX\MUS OAuth
+# sign-ins record an Activity Log entry binding the user and OAuth subject.
+OAUTH_SIGNIN_ACTIVITY_LOG = True
 
 
 # Default for `login_oauth_user(redirect_to=)`: no caller has redeemed `state` yet.
@@ -333,6 +339,7 @@ def login_oauth_user(
 		frappe.get_attr(method)(user=user, provider=provider, claims=data)
 
 	frappe.local.login_manager.login_as(user)
+	_record_oauth_signin_activity(user, provider, data)
 
 	# because of a GET request!
 	frappe.db.commit()
@@ -410,10 +417,13 @@ def update_oauth_user(user: str, data: dict, provider: str):
 				user.set_social_login_userid(provider, userid=data["sub"])
 			case "salesforce":
 				user.set_social_login_userid(provider, userid="/".join(data["sub"].split("/")[-2:]))
+			case "maximus":
+				if userid := _extract_maximus_userid(data):
+					user.set_social_login_userid(provider, userid=userid)
+				else:
+					update_user_record = user.is_new()
 			case _:
-				user_id_property = (
-					frappe.db.get_value("Social Login Key", provider, "user_id_property") or "sub"
-				)
+				user_id_property = _get_oauth_userid_property(provider)
 				user.set_social_login_userid(provider, userid=data[user_id_property])
 
 	if update_user_record:
@@ -424,6 +434,67 @@ def update_oauth_user(user: str, data: dict, provider: str):
 			user.add_roles(default_role)
 
 		user.save()
+
+
+def _get_oauth_userid_property(provider: str) -> str:
+	return frappe.db.get_value("Social Login Key", provider, "user_id_property") or "sub"
+
+
+def _extract_maximus_userid(data: dict) -> str:
+	if not isinstance(data, dict):
+		return ""
+
+	raw_userid = data.get(_get_oauth_userid_property("maximus"))
+	if isinstance(raw_userid, str):
+		cleaned = raw_userid.strip()
+	elif isinstance(raw_userid, int) and not isinstance(raw_userid, bool):
+		cleaned = str(raw_userid)
+	else:
+		return ""
+
+	if not cleaned or any(unicodedata.category(ch) in ("Cc", "Cf") for ch in cleaned):
+		return ""
+	return cleaned
+
+
+def _record_oauth_signin_activity(user: str, provider: str | None, data: dict) -> None:
+	if provider != "maximus" or not user or user.lower() in ("administrator", "guest"):
+		return
+	if getattr(frappe.flags, "read_only", False) or getattr(frappe.db, "in_read_only_transaction", False):
+		return
+
+	userid = _extract_maximus_userid(data)
+	if not userid:
+		return
+
+	savepoint = "oauth_signin_activity_log"
+	savepoint_created = False
+	try:
+		frappe.db.savepoint(savepoint)
+		savepoint_created = True
+		frappe.get_doc(
+			{
+				"doctype": "Activity Log",
+				"user": user,
+				"operation": "Login",
+				"status": "Success",
+				"subject": f"MAX\\MUS sign-in link ({provider}:{userid})",
+			}
+		).insert(ignore_permissions=True)
+		frappe.db.release_savepoint(savepoint)
+	except Exception as e:
+		if savepoint_created:
+			try:
+				frappe.db.rollback(save_point=savepoint)
+				frappe.db.release_savepoint(savepoint)
+			except Exception:
+				try:
+					frappe.db.rollback()
+				except Exception:
+					pass
+		frappe.logger("oauth").error(
+			f"Failed to record OAuth sign-in Activity Log for {user} via {provider}: {type(e).__name__}"
+		)
 
 
 def get_first_name(data: dict) -> str:
