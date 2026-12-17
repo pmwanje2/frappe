@@ -368,9 +368,6 @@ class PrintRouteDocTypeCaseTest(IntegrationTestCase):
 	answered as not found, never as a server error.
 	"""
 
-	def setUp(self):
-		frappe.cache.delete_value("website_404")
-
 	def test_print_route_requires_exact_doctype_name(self):
 		from frappe.website.page_renderers.print_page import PrintPage
 
@@ -382,14 +379,37 @@ class PrintRouteDocTypeCaseTest(IntegrationTestCase):
 		from frappe.utils import set_request
 		from frappe.website.serve import get_response
 
-		for path in ("/dashboard/.env", "/dashboard/phpinfo.php", "/notification/x.js"):
-			with self.subTest(path=path), self.set_user("Guest"):
-				set_request(method="GET", path=path)
-				self.assertEqual(get_response().status_code, 404)
+		for name in ("request", "path"):
+			self._restore_local_after_test(name)
+		# A cached 404 would answer before the renderers run.
+		with patch.dict(frappe.conf, {"disable_website_cache": 1}):
+			for path in ("/dashboard/.env", "/dashboard/phpinfo.php", "/notification/x.js"):
+				with self.subTest(path=path), self.set_user("Guest"):
+					set_request(method="GET", path=path)
+					self.assertEqual(get_response().status_code, 404)
 
 	def test_printview_rejects_wrong_case_doctype(self):
 		from frappe.www.printview import get_context
 
 		params = frappe._dict(doctype="dashboard", name=".env")
-		with patch.object(frappe.local, "form_dict", params):
-			self.assertRaises(frappe.DoesNotExistError, get_context, {})
+		with (
+			patch.object(frappe.local, "form_dict", params),
+			patch("frappe.get_lazy_doc", side_effect=AssertionError("loaded a wrong-case DocType")) as load,
+			self.assertRaises(frappe.DoesNotExistError) as raised,
+		):
+			get_context({})
+		self.assertEqual(raised.exception.doctype, "DocType")
+		load.assert_not_called()
+
+	def _restore_local_after_test(self, name):
+		missing = object()
+		previous = getattr(frappe.local, name, missing)
+
+		def restore():
+			if previous is missing:
+				if hasattr(frappe.local, name):
+					delattr(frappe.local, name)
+			else:
+				setattr(frappe.local, name, previous)
+
+		self.addCleanup(restore)
