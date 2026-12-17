@@ -358,3 +358,38 @@ class PrintViewTest(IntegrationTestCase):
 		stored_doc = frappe.get_doc(doc.doctype, doc.name)
 		self.assertEqual(stored_doc.reference, links[0].name)
 		self.assertEqual(stored_doc.entries[0].reference, links[1].name)
+
+
+class PrintRouteDocTypeCaseTest(IntegrationTestCase):
+	"""`/<DocType>/<name>` print routes accept only the exact DocType name.
+
+	MariaDB's utf8mb4_unicode_ci matches "dashboard" to the DocType "Dashboard", but the
+	controller import is case-sensitive. Scanner requests such as `/dashboard/.env` must be
+	answered as not found, never as a server error.
+	"""
+
+	def setUp(self):
+		frappe.cache.delete_value("website_404")
+
+	def test_print_route_requires_exact_doctype_name(self):
+		from frappe.website.page_renderers.print_page import PrintPage
+
+		self.assertTrue(PrintPage("Dashboard/x").can_render())
+		self.assertFalse(PrintPage("dashboard/x").can_render())
+		self.assertFalse(PrintPage("dashboard/.env").can_render())
+
+	def test_wrong_case_print_route_is_not_found_for_guest(self):
+		from frappe.utils import set_request
+		from frappe.website.serve import get_response
+
+		for path in ("/dashboard/.env", "/dashboard/phpinfo.php", "/notification/x.js"):
+			with self.subTest(path=path), self.set_user("Guest"):
+				set_request(method="GET", path=path)
+				self.assertEqual(get_response().status_code, 404)
+
+	def test_printview_rejects_wrong_case_doctype(self):
+		from frappe.www.printview import get_context
+
+		params = frappe._dict(doctype="dashboard", name=".env")
+		with patch.object(frappe.local, "form_dict", params):
+			self.assertRaises(frappe.DoesNotExistError, get_context, {})
